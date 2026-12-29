@@ -230,11 +230,11 @@ func (e *TokenMismatchError) Error() string {
 
 // Manager handles OAuth2 token acquisition and storage.
 type Manager struct {
-	config     *oauth2.Config
-	tokensDir  string
-	logger     *slog.Logger
-	profileURL string // profile endpoint override for tests
-	revokeURL  string // revocation endpoint override for tests
+	config          *oauth2.Config
+	tokensDir       string
+	logger          *slog.Logger
+	profileURL      string            // profile endpoint override for tests
+	revokeTransport http.RoundTripper // in-memory transport for tests
 
 	// browserFlowFn overrides browserFlow in tests to avoid starting
 	// a real HTTP server and browser. When nil, the real browserFlow
@@ -270,8 +270,8 @@ func (m *Manager) TokenSource(ctx context.Context, email string) (oauth2.TokenSo
 		if len(scopes) == 0 {
 			scopes = m.config.Scopes // fallback for legacy tokens
 		}
-		if err := m.saveToken(email, newToken, scopes); err != nil {
-			m.logger.Warn("failed to save refreshed token", "email", email, "error", err)
+		if err := m.publishToken(email, newToken, scopes, tf); err != nil {
+			return nil, errors.New("refresh publication failed or credential changed")
 		}
 	}
 
@@ -313,8 +313,8 @@ func (m *Manager) ForceRefresh(ctx context.Context, email string) error {
 		if len(scopes) == 0 {
 			scopes = m.config.Scopes // fallback for legacy tokens
 		}
-		if err := m.saveToken(email, newToken, scopes); err != nil {
-			m.logger.Warn("failed to save refreshed token", "email", email, "error", err)
+		if err := m.publishToken(email, newToken, scopes, tf); err != nil {
+			return errors.New("refresh publication failed or credential changed")
 		}
 	}
 	return nil
@@ -815,6 +815,7 @@ type tokenFile struct {
 
 	Scopes   []string `json:"scopes,omitempty"`
 	ClientID string   `json:"client_id,omitempty"`
+	revision [32]byte // digest of the file read before refresh
 }
 
 // loadToken loads a saved token for the given email.
@@ -846,6 +847,7 @@ func (m *Manager) loadTokenFile(email string) (*tokenFile, error) {
 		return nil, err
 	}
 
+	tf.revision = sha256.Sum256(data)
 	return &tf, nil
 }
 
@@ -913,6 +915,11 @@ func (m *Manager) GrantedScopes(email string) []string {
 
 // saveToken saves a token for the given email with the specified scopes.
 func (m *Manager) saveToken(email string, token *oauth2.Token, scopes []string) error {
+	return m.publishToken(email, token, scopes, nil)
+}
+
+// Refresh must not resurrect a retired grant or replace a newer publication.
+func (m *Manager) publishToken(email string, token *oauth2.Token, scopes []string, expected *tokenFile) error {
 	if err := fileutil.SecureMkdirAll(m.tokensDir, 0700); err != nil {
 		return err
 	}
@@ -952,7 +959,15 @@ func (m *Manager) saveToken(email string, token *oauth2.Token, scopes []string) 
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("chmod temp token file: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := WithGmailCredentialLock(context.Background(), m.tokensDir, func() error {
+		if expected != nil {
+			current, err := m.loadTokenFile(email)
+			if err != nil || current.revision != expected.revision {
+				return errors.New("stored credential changed")
+			}
+		}
+		return os.Rename(tmpPath, path)
+	}); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename temp token file: %w", err)
 	}
@@ -1251,54 +1266,60 @@ var ErrRevokeCredentialInvalid = errors.New("stored credential is already expire
 // the token file (backups, other hosts, previously exposed credentials) lose
 // access too — deleting the local file alone would not achieve that.
 func (m *Manager) RevokeToken(ctx context.Context, email string) error {
+	return WithGmailCredentialLock(ctx, m.tokensDir, func() error {
+		if err := m.invalidateSelectionLocked(email); err != nil {
+			return err
+		}
+		return m.revokeLocked(ctx, email)
+	})
+}
+
+func (m *Manager) revokeLocked(ctx context.Context, email string) error {
 	tf, err := m.loadTokenFile(email)
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
 	if err != nil {
-		return fmt.Errorf("load token for %s: %w", email, err)
+		return errors.New("credential unavailable")
 	}
 	credential := tf.RefreshToken
 	if credential == "" {
 		credential = tf.AccessToken
 	}
 	if credential == "" {
-		return fmt.Errorf("token for %s holds no credential to revoke", email)
+		return errors.New("no credential to revoke")
 	}
-
-	endpoint := m.revokeURL
-	if endpoint == "" {
-		endpoint = defaultRevokeURL
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, revokeTimeout)
+	reqCtx, cancel := context.WithTimeout(credentialContext{ctx}, revokeTimeout)
 	defer cancel()
 	form := url.Values{"token": {credential}}
-	req, err := http.NewRequestWithContext(
-		reqCtx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, defaultRevokeURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return fmt.Errorf("create revocation request: %w", err)
+		return errors.New("cannot prepare revocation")
 	}
+	req.GetBody = nil
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := http.DefaultClient.Do(req)
+	transport := m.revokeTransport
+	if transport == nil {
+		transport = gmailTransport()
+	}
+	resp, err := transport.RoundTrip(req)
 	if err != nil {
-		return fmt.Errorf("revoke token for %s: %w", email, err)
+		return errors.New("revocation request failed")
 	}
 	defer func() { _ = resp.Body.Close() }()
-
 	if resp.StatusCode == http.StatusOK {
 		return nil
 	}
-	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode == http.StatusBadRequest {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4097))
 		var apiErr struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error == "invalid_token" {
-			return fmt.Errorf("revoke token for %s: %w", email, ErrRevokeCredentialInvalid)
+		if readErr == nil && len(body) <= 4096 && json.Unmarshal(body, &apiErr) == nil && apiErr.Error == "invalid_token" {
+			return ErrRevokeCredentialInvalid
 		}
 	}
-	return fmt.Errorf(
-		"revoke token for %s: revocation endpoint returned HTTP %d: %s",
-		email, resp.StatusCode, strings.TrimSpace(string(body)))
+	return fmt.Errorf("revocation endpoint returned HTTP %d", resp.StatusCode)
 }
 
 // RevokeStoredCredential revokes the credential stored for email in
@@ -1391,9 +1412,13 @@ func findEquivalentTokenEmails(tokensDir, email string) []string {
 
 // DeleteToken removes the token file for the given email.
 func (m *Manager) DeleteToken(email string) error {
-	path := m.tokenPath(email)
-	err := os.Remove(path)
-	if os.IsNotExist(err) {
+	err := WithGmailCredentialLock(context.Background(), m.tokensDir, func() error {
+		if err := m.invalidateSelectionLocked(email); err != nil {
+			return err
+		}
+		return os.Remove(m.tokenPath(email))
+	})
+	if errors.Is(err, os.ErrNotExist) {
 		return nil // Already gone
 	}
 	return err

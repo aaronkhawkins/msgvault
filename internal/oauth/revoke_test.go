@@ -2,9 +2,10 @@ package oauth
 
 import (
 	"context"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,20 +14,22 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// newRevokeServer records the credential each revocation request carries and
-// responds with the given status and body.
-func newRevokeServer(t *testing.T, status int, body string) (*httptest.Server, *[]string) {
+type offlineRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f offlineRoundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func revokeFixture(t *testing.T, status int, body string) (http.RoundTripper, *[]string) {
 	t.Helper()
 	var revoked []string
-	srv := httptest.NewServer(http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			assert.NoError(t, r.ParseForm())
-			revoked = append(revoked, r.PostForm.Get("token"))
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte(body))
-		}))
-	t.Cleanup(srv.Close)
-	return srv, &revoked
+	return offlineRoundTrip(func(r *http.Request) (*http.Response, error) {
+		defer func() { _ = r.Body.Close() }()
+		assert.Equal(t, "POST", r.Method)
+		assert.Empty(t, r.URL.RawQuery)
+		assert.Nil(t, r.GetBody)
+		require.NoError(t, r.ParseForm())
+		revoked = append(revoked, r.PostForm.Get("token"))
+		return &http.Response{StatusCode: status, Header: http.Header{"Location": {"https://elsewhere.invalid/"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}), &revoked
 }
 
 func TestRevokeToken(t *testing.T) {
@@ -59,7 +62,7 @@ func TestRevokeToken(t *testing.T) {
 			status:      http.StatusBadRequest,
 			body:        `{"error": "invalid_request"}`,
 			wantErr:     true,
-			errContains: "invalid_request",
+			errContains: "HTTP 400",
 		},
 		{
 			name:        "server error is a real failure",
@@ -75,9 +78,9 @@ func TestRevokeToken(t *testing.T) {
 			assert := assert.New(t)
 			require := require.New(t)
 
-			srv, revoked := newRevokeServer(t, tt.status, tt.body)
+			srv, revoked := revokeFixture(t, tt.status, tt.body)
 			mgr := setupTestManager(t, Scopes)
-			mgr.revokeURL = srv.URL
+			mgr.revokeTransport = srv
 			writeTokenFile(t, mgr, email, oauth2.Token{
 				AccessToken:  "access-token",
 				RefreshToken: "refresh-token",
@@ -108,9 +111,9 @@ func TestRevokeToken(t *testing.T) {
 // token (e.g. a partially written or hand-copied file): the access token is
 // the only revocable credential left.
 func TestRevokeToken_FallsBackToAccessToken(t *testing.T) {
-	srv, revoked := newRevokeServer(t, http.StatusOK, "")
+	srv, revoked := revokeFixture(t, http.StatusOK, "")
 	mgr := setupTestManager(t, Scopes)
-	mgr.revokeURL = srv.URL
+	mgr.revokeTransport = srv
 	writeTokenFile(t, mgr, "user@example.com", oauth2.Token{
 		AccessToken: "access-only",
 		TokenType:   "Bearer",
