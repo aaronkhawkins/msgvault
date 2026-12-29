@@ -22,6 +22,7 @@ import (
 	"go.kenn.io/msgvault/internal/deletion"
 	msgexport "go.kenn.io/msgvault/internal/export"
 	"go.kenn.io/msgvault/internal/fileutil"
+	"go.kenn.io/msgvault/internal/oauth"
 	"go.kenn.io/msgvault/internal/query"
 	"go.kenn.io/msgvault/internal/scheduler"
 	"go.kenn.io/msgvault/internal/search"
@@ -1932,7 +1933,9 @@ func (s *Server) handleUploadToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to set token permissions")
 		return
 	}
-	if err := os.Rename(tmpPath, tokenPath); err != nil {
+	if err := oauth.WithGmailCredentialLock(r.Context(), tokensDir, func() error {
+		return os.Rename(tmpPath, tokenPath)
+	}); err != nil {
 		_ = os.Remove(tmpPath)
 		writeError(w, http.StatusInternalServerError, "internal_error", "Failed to save token")
 		return
